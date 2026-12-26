@@ -72,6 +72,65 @@ def _filter_gitignored(project_root: Path, rel_paths: list[str]) -> list[str]:
         return rel_paths
 
 
+def _recorded_path_present(recorded: str, resolved: Path, siblings: Sequence[str] = ()) -> bool:
+    """Whether *resolved* is the kind *recorded* claims (#8064).
+
+    A recorded value ending in ``/`` is a directory claim and passes
+    only if a directory is there; any other recorded value names a
+    file and passes only if a file is there. A value written entirely
+    with Windows separators claims a directory with a trailing ``\\``
+    instead; a backslash inside a POSIX-spelled value is a filename
+    character, as in the skill ledger's classification. Install also
+    records a deployed folder row without the slash (the skill folder
+    beside its files); such a row is the ancestor of the sibling
+    claims under it, and that ancestry is its directory claim. A lone
+    recorded file replaced by a folder has no claim under it, so it
+    stays a file claim and is missing. Links are followed here;
+    callers keep their absolute-symlink refusal.
+    """
+    directory_claim = (
+        recorded.endswith("/")
+        or ("/" not in recorded and recorded.endswith("\\"))
+        or any(sibling.startswith(f"{recorded.rstrip('/')}/") for sibling in siblings)
+    )
+    return resolved.is_dir() if directory_claim else resolved.is_file()
+
+
+def _resolve_deployed_file_path(
+    value: str,
+    project_root: Path,
+    targets: Sequence[TargetProfile],
+) -> Path | None:
+    """Resolve a lock path only within the workspace or a live target root."""
+    from ..integration.base_integrator import BaseIntegrator
+    from ..utils.path_security import PathTraversalError, ensure_path_within
+
+    if "://" in value:
+        return None
+    candidate = Path(value.rstrip("/"))
+    if not candidate.is_absolute():
+        rel_path = candidate.as_posix()
+        # Historical claims remain verifiable after current replay intent changes.
+        allowed_prefixes = (
+            *BaseIntegrator._get_integration_prefixes(),
+            *BaseIntegrator._get_integration_prefixes(targets=targets),
+        )
+        if not BaseIntegrator.validate_deploy_path(
+            rel_path, project_root, allowed_prefixes=allowed_prefixes
+        ):
+            return None
+        return project_root / candidate
+    for target in targets:
+        deploy_root = getattr(target, "managed_deploy_root", None)
+        if deploy_root is None:
+            continue
+        try:
+            return ensure_path_within(candidate, deploy_root)
+        except PathTraversalError:
+            continue
+    return None
+
+
 def _canonical_skill_names(
     package_info: object, validation: object | None
 ) -> frozenset[str] | None:

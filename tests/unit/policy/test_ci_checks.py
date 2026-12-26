@@ -750,6 +750,97 @@ class TestDeployedFilesPresent:
             "Gitignored path must be filtered out of failure details"
         )
 
+    @pytest.mark.parametrize(
+        ("recorded", "on_disk"),
+        [
+            # A recorded file replaced by a directory is missing (#8064).
+            (".github/skills/review/SKILL.md", "directory"),
+            # A directory claim (trailing slash) replaced by a file is missing.
+            (".github/skills/review/", "file"),
+        ],
+    )
+    def test_fail_wrong_kind_on_disk_audit_and_frozen(self, tmp_path, recorded, on_disk):
+        """One cell per case for both audit --ci and install --frozen (#8064).
+
+        Both callers share ``find_missing_deployed_files``: audit through
+        ``_check_deployed_files_present``, frozen through the default
+        (mirror-only) read. Something existing at the recorded path is
+        not enough; it must be the recorded kind.
+        """
+        from apm_cli.deps.lockfile import LockFile, get_lockfile_path
+        from apm_cli.policy.ci_checks import find_missing_deployed_files
+
+        target = tmp_path / recorded.rstrip("/")
+        if on_disk == "directory":
+            target.mkdir(parents=True)
+        else:
+            target.parent.mkdir(parents=True)
+            target.write_text("not a directory\n", encoding="utf-8")
+        assert target.exists()  # the wrong kind is really there
+        _write_lockfile(
+            tmp_path,
+            textwrap.dedent(f"""\
+                lockfile_version: '1'
+                generated_at: '2025-01-01T00:00:00Z'
+                dependencies:
+                  - repo_url: owner/repo
+                    deployed_files:
+                      - {recorded}
+            """),
+        )
+        lock = LockFile.read(get_lockfile_path(tmp_path))
+
+        audit = _check_deployed_files_present(tmp_path, lock)
+        assert not audit.passed
+        assert recorded in audit.details
+
+        frozen_missing, _gitignored, _pairs = find_missing_deployed_files(tmp_path, lock)
+        assert recorded in frozen_missing
+
+    def test_pass_recorded_directory_present(self, tmp_path):
+        """Control: a directory claim with a directory there passes (#8064)."""
+        (tmp_path / ".github/skills/review").mkdir(parents=True)
+        _write_lockfile(
+            tmp_path,
+            textwrap.dedent("""\
+                lockfile_version: '1'
+                generated_at: '2025-01-01T00:00:00Z'
+                dependencies:
+                  - repo_url: owner/repo
+                    deployed_files:
+                      - .github/skills/review/
+            """),
+        )
+        from apm_cli.deps.lockfile import LockFile, get_lockfile_path
+
+        lock = LockFile.read(get_lockfile_path(tmp_path))
+        assert _check_deployed_files_present(tmp_path, lock).passed
+
+    def test_pass_unslashed_folder_row_with_its_files(self, tmp_path):
+        """Control: install records the skill folder row without a slash.
+
+        ``.claude/skills/review`` beside the files under it is a
+        directory claim by ancestry; an intact install must pass, and
+        the folder replaced by a file must fail (#8064).
+        """
+        _make_deployed_file(tmp_path, ".claude/skills/review/SKILL.md")
+        _write_lockfile(
+            tmp_path,
+            textwrap.dedent("""\
+                lockfile_version: '1'
+                generated_at: '2025-01-01T00:00:00Z'
+                dependencies:
+                  - repo_url: owner/repo
+                    deployed_files:
+                      - .claude/skills/review
+                      - .claude/skills/review/SKILL.md
+            """),
+        )
+        from apm_cli.deps.lockfile import LockFile, get_lockfile_path
+
+        lock = LockFile.read(get_lockfile_path(tmp_path))
+        assert _check_deployed_files_present(tmp_path, lock).passed
+
 
 class TestNoOrphans:
     def test_pass_no_orphans(self, tmp_path):
